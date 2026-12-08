@@ -1,0 +1,52 @@
+{
+  "name": "fast-flow-music-mcp",
+  "version": "0.1.0",
+  "description": "Fast, lean local MCP server for Google Flow Music (Lyria 3.5) using in-page JS, instant CDP text input, no-autoplay silencing, lossless WAV/MP3/M4A CDP downloads, and concurrent job queueing",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "fast-flow-music-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/maximhar/flow-music-mcp.git"
+  },
+  "homepage": "https://github.com/maximhar/flow-music-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/maximhar/flow-music-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "google-flow-music",
+    "lyria",
+    "music-generation",
+    "playwright",
+    "cdp"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "npm run build",
+    "start": "node dist/index.js",
+    "setup": "node dist/index.js setup",
+    "login": "node dist/index.js login",
+    "cli": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "playwright-core": "^1.63.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.2",
+    "typescript": "^5.8.2"
+  }
+}
