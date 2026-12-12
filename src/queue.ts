@@ -18,20 +18,11 @@ import {
   type SongCard,
 } from "./driver.js";
 
-export type JobStatus = "queued" | "submitting" | "rendering" | "downloading" | "done" | "failed" | "cancelled";
+import { parseTrack, type TrackInput } from "./inputs.js";
+import { submitAdvanced, waitForResult, type AdvancedTrack } from "./advanced.js";
+export type { TrackInput } from "./inputs.js";
 
-export interface TrackInput {
-  prompt: string;
-  title?: string;
-  instrumental?: boolean;
-  lyrics?: string;
-  model?: string;
-  bpm?: number;
-  length?: string | number;
-  seed?: number;
-  format?: AudioFormat;
-  retries?: number;
-}
+export type JobStatus = "queued" | "submitting" | "rendering" | "downloading" | "done" | "failed" | "cancelled";
 
 export interface JobTimings {
   uiWaitMs?: number;
@@ -50,6 +41,7 @@ export interface Job {
   songTitle: string;
   songId?: string;
   songUrl?: string;
+  sessionUrl?: string;
   params: TrackInput;
   files: string[];
   progress?: string;
@@ -141,6 +133,8 @@ export class FlowMusicManager {
       title: j.songTitle,
       song_id: j.songId,
       song_url: j.songUrl,
+      session_url: j.sessionUrl,
+      mode: "audio_path" in j.params ? "reference" : "mode" in j.params ? j.params.mode : undefined,
       format: j.params.format ?? "wav",
       progress: j.progress,
       files: j.files,
@@ -164,6 +158,8 @@ export class FlowMusicManager {
   }
 
   enqueue(project: string, tracks: TrackInput[]): { output_dir: string; jobs: ReturnType<FlowMusicManager["view"]>[] } {
+    if (!Array.isArray(tracks) || tracks.length < 1 || tracks.length > 50) throw new Error("Expected 1–50 tracks.");
+    tracks = tracks.map(parseTrack);
     const outDir = projectDir(project);
     const onDisk = existsSync(outDir) ? readdirSync(outDir).map((f) => Number(f.match(/^track-(\d+)/)?.[1] ?? 0)) : [];
     const inQueue = this.list()
@@ -171,16 +167,19 @@ export class FlowMusicManager {
       .map((j) => Number(j.fileStem.match(/^track-(\d+)/)?.[1] ?? 0));
     const offset = Math.max(0, ...onDisk, ...inQueue);
 
+    const usedStems = new Set(this.list().filter(j => j.outputDir === outDir).map(j => j.fileStem.toLowerCase()));
     const usedTitles = new Set(this.list().map((j) => j.songTitle.toLowerCase()));
     const safeProject = project.replace(/[^\w.-]+/g, "-");
     const created: Job[] = [];
 
     for (const [i, raw] of tracks.entries()) {
       const id = randomUUID().slice(0, 8);
-      const fileStem = raw.title
+      let fileStem = raw.title
         ? raw.title.trim().replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "") || `track-${String(offset + i + 1).padStart(2, "0")}`
         : `track-${String(offset + i + 1).padStart(2, "0")}`;
 
+      if (usedStems.has(fileStem.toLowerCase())) fileStem += "-" + id;
+      usedStems.add(fileStem.toLowerCase());
       let songTitle = raw.title?.trim() || `${safeProject}-${fileStem}`;
       if (usedTitles.has(songTitle.toLowerCase())) {
         songTitle = `${songTitle}-${id.slice(0, 4)}`;
@@ -194,7 +193,7 @@ export class FlowMusicManager {
         outputDir: outDir,
         fileStem,
         songTitle,
-        params: { format: "wav", retries: 1, ...raw },
+        params: raw,
         files: [],
         attempts: 0,
         timings: {},
@@ -228,6 +227,7 @@ export class FlowMusicManager {
         job.error = undefined;
         job.finishedAt = undefined;
         job.progress = undefined;
+        job.sessionUrl = job.songId = job.songUrl = undefined;
         requeued.push(job);
       }
     }
@@ -325,7 +325,9 @@ export class FlowMusicManager {
           if (wait > 0) await new Promise((r) => setTimeout(r, wait));
         }
 
+        if (next.status !== "queued") continue;
         next.status = "submitting";
+        this.lastSubmitAt = Date.now();
         next.attempts++;
         void this.submitOne(next);
       }
@@ -334,9 +336,57 @@ export class FlowMusicManager {
     }
   }
 
+  private async runAdvanced(job: Job, track: AdvancedTrack, t0: number) {
+    // Producer can rename songs and includes the reference in its conversation.
+    // Use a dedicated page per job, never the shared Compose monitor's FIFO.
+    const page = await this.uiLock.run(async () => {
+      job.timings.uiWaitMs = Date.now() - t0;
+      const host = await getMusicPage();
+      return host.context().newPage();
+    });
+    try {
+      job.progress = "submitting";
+      await submitAdvanced(page, track, job.songTitle);
+      job.timings.submitMs = Date.now() - t0;
+      const renderStart = Date.now();
+      job.status = "rendering";
+      job.progress = "generating";
+      job.sessionUrl = page.url();
+      let song: SongCard;
+      try {
+        song = await waitForResult(page, "song_id" in track ? track.song_id : undefined);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        if (reason.startsWith("Flow Music error:") && !isPolicyError(reason) && (track.retries ?? 0) > 0) {
+          track.retries = (track.retries ?? 0) - 1;
+          job.note = "Retrying after " + reason;
+          job.status = "queued";
+          return;
+        }
+        throw error;
+      }
+      job.timings.renderMs = Date.now() - renderStart;
+      job.songId = song.id;
+      job.songUrl = song.url;
+      job.songTitle = song.title || job.songTitle;
+      job.status = "downloading";
+      job.progress = "downloading";
+      await this.finalizeDownload(job, song, page);
+    } finally {
+      if (/\/session\/[0-9a-f-]{36}/i.test(page.url())) job.sessionUrl = page.url();
+      await page.close().catch(() => {});
+      void this.pump();
+    }
+  }
+
   private async submitOne(job: Job): Promise<void> {
     const t0 = Date.now();
     try {
+      const params = job.params;
+      if ("audio_path" in params || "song_id" in params) {
+        await this.runAdvanced(job, params, t0);
+        return;
+      }
       await this.uiLock.run(async () => {
         const uiStart = Date.now();
         job.timings.uiWaitMs = uiStart - t0;
@@ -364,14 +414,8 @@ export class FlowMusicManager {
 
         job.progress = "submitting";
         await fillComposeAndSubmitFast(page, {
-          prompt: job.params.prompt,
+          ...params,
           title: job.songTitle,
-          instrumental: job.params.instrumental,
-          lyrics: job.params.lyrics,
-          model: job.params.model,
-          bpm: job.params.bpm,
-          length: job.params.length,
-          seed: job.params.seed,
         });
 
         this.lastSubmitAt = Date.now();
@@ -398,6 +442,7 @@ export class FlowMusicManager {
       void this.pump();
     } catch (err) {
       job.status = "failed";
+      job.progress = undefined;
       job.error = err instanceof Error ? err.message : String(err);
       job.finishedAt = new Date().toISOString();
       job.timings.totalMs = Date.now() - t0;
@@ -507,7 +552,7 @@ export class FlowMusicManager {
     return activeList.sort((a, b) => a.renderStartedAt - b.renderStartedAt)[0];
   }
 
-  private async finalizeDownload(job: Job, song: SongCard): Promise<void> {
+  private async finalizeDownload(job: Job, song: SongCard, sourcePage?: Page): Promise<void> {
     const dlStart = Date.now();
     try {
       mkdirSync(job.outputDir, { recursive: true });
@@ -516,7 +561,7 @@ export class FlowMusicManager {
 
       const release = await this.uiLock.acquire();
       try {
-        const page = await getMusicPage();
+        const page = sourcePage ?? await getMusicPage();
         await silencePlayerFast(page);
         const saved = await downloadSongFast(page, song.id, stem, format, release);
         job.files = saved;

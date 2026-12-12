@@ -19,7 +19,7 @@ Usage:
                                               Download existing songs (0 credits)
   fast-flow-music-mcp new-session             Start a fresh studio session
   fast-flow-music-mcp generate <project> '<tracks json>'
-                                              Generate one or more songs concurrently
+                                              Generate tracks (prompt, optional audio_path) or remix (song_id, mode, prompt)
 
 Environment variables:
   FLOW_MUSIC_CONCURRENCY=3    Simultaneous generations (1-6)
@@ -81,11 +81,7 @@ export async function runCli(argv: string[]): Promise<void> {
       if (!project || !tracksJson) {
         throw new Error("Usage: fast-flow-music-mcp generate <project> '<tracks json>'");
       }
-      const rawTracks = JSON.parse(tracksJson) as Partial<TrackInput>[];
-      const tracks: TrackInput[] = rawTracks.map((t) => ({
-        prompt: t.prompt ?? "",
-        ...t,
-      }));
+      const tracks: TrackInput[] = JSON.parse(tracksJson);
       const queued = manager.enqueue(project, tracks);
       console.log("QUEUED:", JSON.stringify(queued, null, 2));
       for (;;) {
@@ -93,6 +89,7 @@ export async function runCli(argv: string[]): Promise<void> {
         const summary = res.jobs.map((j) => `${j.track}:${j.status}${j.progress ? `(${j.progress})` : ""}`).join("  ");
         console.error(`[${new Date().toISOString().slice(11, 19)}] ${summary}`);
         if (res.finished) {
+          if (res.jobs.some((job) => job.status === "failed")) process.exitCode = 1;
           console.log("RESULT:", JSON.stringify(res, null, 2));
           break;
         }

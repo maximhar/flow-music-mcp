@@ -2,6 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { composeSchema, referenceSchema, remixSchema } from "./inputs.js";
 import { runCli } from "./cli.js";
 import { FlowMusicManager } from "./queue.js";
 
@@ -17,9 +18,9 @@ const server = new McpServer({ name: "fast-flow-music-mcp", version: "0.1.0" });
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
-async function reply(work: Promise<unknown> | unknown): Promise<ToolResult> {
+async function reply(work: () => unknown): Promise<ToolResult> {
   try {
-    const data = await work;
+    const data = await work();
     return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
   } catch (err) {
     return {
@@ -28,25 +29,6 @@ async function reply(work: Promise<unknown> | unknown): Promise<ToolResult> {
     };
   }
 }
-
-const trackSchema = z.object({
-  prompt: z.string().min(1).describe("Sound description prompt (style, instrumentation, harmony, structure, dynamics, production)."),
-  title: z.string().max(100).optional().describe("Optional song title (also used as output filename stem)."),
-  instrumental: z.boolean().default(false).describe("true toggles Instrumental mode ON (no vocals/lyrics)."),
-  lyrics: z.string().optional().describe("Optional lyrics when instrumental is false."),
-  model: z.enum(["Lyria 3.5", "Lyria 3 Pro"]).optional().describe("Flow Music model (defaults to Lyria 3.5)."),
-  bpm: z.number().int().min(30).max(240).optional().describe("Optional target tempo in BPM."),
-  length: z
-    .union([z.number().int().min(15).max(300), z.string().min(1)])
-    .optional()
-    .describe("Optional target length (seconds as number, e.g. 150, or 'm:ss' string, e.g. '2:30')."),
-  seed: z.number().int().min(0).optional().describe("Optional deterministic generation seed."),
-  format: z
-    .enum(["wav", "mp3", "m4a", "stems"])
-    .default("wav")
-    .describe("Download format: 'wav' (lossless default), 'mp3', 'm4a', or 'stems'."),
-  retries: z.number().int().min(0).max(3).default(1).describe("Auto-retries if Flow Music reports a transient generation error."),
-});
 
 server.registerTool(
   "music_status",
@@ -59,7 +41,7 @@ server.registerTool(
     },
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
-  ({ detailed }) => reply(manager.status(detailed)),
+  ({ detailed }) => reply(() => manager.status(detailed)),
 );
 
 server.registerTool(
@@ -67,14 +49,29 @@ server.registerTool(
   {
     title: "Queue fast concurrent Flow Music generations",
     description:
-      "Queue 1-50 Lyria 3.5 / Lyria 3 Pro music generations in Google Flow Music. Runs up to FLOW_MUSIC_CONCURRENCY (default 3) concurrently with instant CDP text input, silent no-autoplay playback guard, and automatic lossless WAV/MP3/M4A downloads. Returns job IDs immediately; poll with music_wait.",
+      "Queue 1-50 Flow Music tracks. Use plain Compose or supply audio_path to upload your audio to Google Flow Producer. Optional clip_start_seconds and clip_end_seconds send only a local FFmpeg excerpt. Reference prompts request Lyria 3.5 and musical settings; Producer can choose how to interpret them. Runs up to FLOW_MUSIC_CONCURRENCY (default 3) concurrently with instant CDP text input, silent no-autoplay playback guard, and automatic lossless WAV/MP3/M4A downloads. Returns job IDs immediately; poll with music_wait.",
     inputSchema: {
       project: z.string().min(1).describe("Output folder name under FLOW_MUSIC_OUTPUT_DIR (default ~/flow-music-out)."),
-      tracks: z.array(trackSchema).min(1).max(50),
+      tracks: z.array(z.union([referenceSchema, composeSchema])).min(1).max(50),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  ({ project, tracks }) => reply(manager.enqueue(project, tracks)),
+  ({ project, tracks }) => reply(() => manager.enqueue(project, tracks)),
+);
+
+server.registerTool(
+  "music_remix",
+  {
+    title: "Remix existing Flow Music songs",
+    description:
+      "Create new songs from Flow song UUIDs. Cover uses strength (0 similar to 1 different, default 0.5). Replace or extend require start_seconds and end_seconds as absolute timeline positions. These are paid generations. Use music_wait for files.",
+    inputSchema: {
+      project: z.string().min(1).describe("Output folder name."),
+      tracks: z.array(remixSchema).min(1).max(50),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  ({ project, tracks }) => reply(() => manager.enqueue(project, tracks)),
 );
 
 server.registerTool(
@@ -89,7 +86,7 @@ server.registerTool(
     },
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
-  ({ job_ids, timeout_seconds }) => reply(manager.wait(job_ids, timeout_seconds)),
+  ({ job_ids, timeout_seconds }) => reply(() => manager.wait(job_ids, timeout_seconds)),
 );
 
 server.registerTool(
@@ -100,7 +97,7 @@ server.registerTool(
     inputSchema: { job_id: z.string().min(1) },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
-  ({ job_id }) => reply(manager.view(manager.cancel(job_id))),
+  ({ job_id }) => reply(() => manager.view(manager.cancel(job_id))),
 );
 
 server.registerTool(
@@ -111,7 +108,7 @@ server.registerTool(
     inputSchema: { job_ids: z.array(z.string()).optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  ({ job_ids }) => reply({ jobs: manager.retry(job_ids).map((j) => manager.view(j)) }),
+  ({ job_ids }) => reply(() => ({ jobs: manager.retry(job_ids).map((j) => manager.view(j)) })),
 );
 
 server.registerTool(
@@ -124,7 +121,7 @@ server.registerTool(
     },
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
-  ({ scope }) => reply(manager.listSongs(scope)),
+  ({ scope }) => reply(() => manager.listSongs(scope)),
 );
 
 server.registerTool(
@@ -139,7 +136,7 @@ server.registerTool(
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
-  ({ project, songs, format }) => reply(manager.downloadExisting(project, songs, format)),
+  ({ project, songs, format }) => reply(() => manager.downloadExisting(project, songs, format)),
 );
 
 server.registerTool(
@@ -150,7 +147,7 @@ server.registerTool(
     inputSchema: {},
     annotations: { openWorldHint: true },
   },
-  () => reply(manager.newSession()),
+  () => reply(() => manager.newSession()),
 );
 
 await server.connect(new StdioServerTransport());
