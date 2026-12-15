@@ -1,18 +1,18 @@
 # fast-flow-music-mcp
 
-Fast, lean local MCP server & CLI for **Google Flow Music** (`https://www.flowmusic.app/`, powered by **Lyria 3.5** and **Lyria 3 Pro**).
+Fast, lean local MCP server & CLI for **Google Flow Music** (`https://www.flowmusic.app/`, powered by **Lyria 4**).
 
 Mirrors `fast-flow-mcp` and shares the same signed-in Flow Chrome CDP session (`127.0.0.1:9333`) on its own `flowmusic.app` tab:
 
 - **Silent no-autoplay guard:** Patches `HTMLMediaElement.prototype.play` + live `AudioContext.prototype.resume` and auto-pauses the player so generated tracks never autoplay out loud.
-- **Direct Compose panel control:** Instrumental toggle, Lyrics, Sound description, Advanced (`BPM`, `Length`, `Seed`, `Model`), and deterministic Title assignment for unambiguous concurrent job matching.
+- **Producer chat** opens one side chat per job. Each job checks its submitted message and finds the resulting song by UUID within that conversation. The requested title still determines the local filename.
 - **Lossless WAV / MP3 / M4A / Stems downloads:** Event-driven CDP downloads (`Browser.downloadWillBegin` + `Browser.downloadProgress`) with magic-byte extension verification.
 - **Concurrent queue:** Runs up to `FLOW_MUSIC_CONCURRENCY` (default `3`, max `6`) simultaneous generations in parallel.
 
 ## MCP Tools
 
 - `music_status` — check session, signed-in account, model, optional credit balance, and queue state.
-- `music_generate` — queue 1–50 Compose tracks or attach `audio_path` as described below (`prompt`, `title?`, `instrumental?`, `lyrics?`, `model?`, `bpm?`, `length?`, `seed?`, `format?` (`wav`|`mp3`|`m4a`|`stems`), `retries?`).
+- `music_generate` — queue 1–50 Producer tracks or attach `audio_path` as described below (`prompt`, `title?`, `instrumental?`, `lyrics?`, `model?`, `bpm?`, `length?`, `seed?`, `format?` (`wav`|`mp3`|`m4a`|`stems`), `retries?`).
 - `music_remix` — create covers, replace a region or extend an existing Flow song by UUID.
 - `music_wait` — wait up to 40s for jobs to complete and return downloaded file paths + timings.
 - `music_cancel` / `music_retry` — manage queued/failed jobs.
@@ -40,7 +40,7 @@ Use `music_generate` with an absolute `audio_path` to attach music you have perm
 }
 ```
 
-The audio route asks Flow Producer for one Lyria 3.5 song. Title, tempo, instrumental mode and duration are requests in the brief. Producer can choose a different title, ask a follow-up question, or include some of the source recording. Audition the newly played sections for melody retention. Check the returned `session_url` if there is no finished song. Use plain Compose for direct model, lyrics and seed controls.
+Text and reference jobs request Lyria 4 by default. Producer interprets the title, lyrics, tempo, instrumental mode, duration, seed and model as instructions. Older model names remain valid requests, but the model and seed cannot be pinned. Check the song page for the model used. Producer can rename a song or ask a follow-up question. Inspect `session_url` before retrying a failed job.
 
 Use `music_remix` with an existing Flow `song_id` from `music_songs` or a completed job. Each track creates a new song and can consume credits. Example showing three **separate** jobs on the same source, with an illustrative UUID:
 
@@ -56,7 +56,7 @@ Use `music_remix` with an existing Flow `song_id` from `music_songs` or a comple
 ```
 
 - **Cover** reinterprets the whole track. Strength runs from 0 (similar) to 1 (different) in 0.01 increments, default 0.5.
-- **Replace** edits a single selection. **Extend** starts at a selected point and generates until the specified end, so the existing tail can change. Both times are absolute seconds in 0.1-second steps. The connector checks the timeline before submitting and fails if Flow clamps it.
+- **Replace** edits a single selection. **Extend** starts at a selected point and generates until the specified end, so the existing tail can change. Both times are absolute seconds in 0.1-second steps. Producer now receives these boundaries and cover strength in the prompt. Verify the resulting edit by ear because Flow no longer exposes the old timeline controls here.
 - Remixes accept an optional `seed`. Both new routes accept `title`, `format` and `retries` (default 0). They use separate guarded tabs, share the queue and close their own tabs on completion. Follow jobs with `music_wait` on the same server process. Inspect any failed session before retrying to avoid duplicate charges.
 - CLI usage is `node dist/index.js generate <project> '<tracks JSON array>'` for all modes. After rebuilding, restart any running stdio client connection to discover the new schema. Run `npm test` for local checks without Flow credits.
 

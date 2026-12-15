@@ -7,11 +7,11 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { referencePrompt, withReference } from "../dist/advanced.js";
+import { producerPrompt, withReference } from "../dist/advanced.js";
 import { FlowMusicManager } from "../dist/queue.js";
 
 test("reference brief includes musical constraints without disclosing local paths", () => {
-  const request = referencePrompt({
+  const request = producerPrompt({
     audio_path: "/private/demo.wav", prompt: "Keep the first four bars.", instrumental: true,
     bpm: 63, length: 150,
   }, "Orbit");
@@ -54,6 +54,7 @@ test("stdio advertises reference and remix inputs, rejects malformed calls witho
   }));
   t.after(() => client.close());
   const { tools } = await client.listTools();
+  assert.match(JSON.stringify(tools.find(t => t.name === "music_generate").inputSchema), /Lyria 4/);
   for (const [name, field] of [["music_generate", "clip_start_seconds"], ["music_remix", "strength"]]) {
     const tool = tools.find(t => t.name === name);
     assert.ok(JSON.stringify(tool.inputSchema).includes(field));

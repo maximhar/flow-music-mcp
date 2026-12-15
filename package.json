@@ -1,7 +1,7 @@
 {
   "name": "fast-flow-music-mcp",
   "version": "0.1.0",
-  "description": "Fast, lean local MCP server for Google Flow Music (Lyria 3.5) using in-page JS, instant CDP text input, no-autoplay silencing, lossless WAV/MP3/M4A CDP downloads, and concurrent job queueing",
+  "description": "Fast, lean local MCP server for Google Flow Music (Lyria 4) using in-page JS, instant CDP text input, no-autoplay silencing, lossless WAV/MP3/M4A CDP downloads, and concurrent job queueing",
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",

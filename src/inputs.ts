@@ -5,15 +5,15 @@ import { z } from "zod";
 export const composeSchema = z.strictObject({
   prompt: z.string().min(1).describe("Sound description prompt (style, instrumentation, harmony, structure, dynamics, production)."),
   title: z.string().max(100).optional().describe("Optional song title (also used as output filename stem)."),
-  instrumental: z.boolean().default(false).describe("true toggles Instrumental mode ON (no vocals/lyrics)."),
+  instrumental: z.boolean().default(false).describe("Request instrumental music without vocals or lyrics."),
   lyrics: z.string().optional().describe("Optional lyrics when instrumental is false."),
-  model: z.enum(["Lyria 3.5", "Lyria 3 Pro"]).optional().describe("Flow Music model (defaults to Lyria 3.5)."),
+  model: z.enum(["Lyria 4", "Lyria 3.5", "Lyria 3 Pro"]).optional().describe("Requested model (default Lyria 4). Producer chooses the actual model."),
   bpm: z.number().int().min(30).max(240).optional().describe("Optional target tempo in BPM."),
   length: z
     .union([z.number().int().min(15).max(300), z.string().min(1)])
     .optional()
     .describe("Optional target length (seconds as number, e.g. 150, or 'm:ss' string, e.g. '2:30')."),
-  seed: z.number().int().min(0).optional().describe("Optional deterministic generation seed."),
+  seed: z.number().int().min(0).optional().describe("Requested seed. Producer does not guarantee reproducibility."),
   format: z
     .enum(["wav", "mp3", "m4a", "stems"])
     .default("wav")

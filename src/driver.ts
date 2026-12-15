@@ -13,7 +13,6 @@ import {
 import { extensionOf, moveFile, unpackArchive } from "./files.js";
 
 export type AudioFormat = "wav" | "mp3" | "m4a" | "stems";
-export type MusicModel = "Lyria 3.5" | "Lyria 3 Pro";
 
 export interface MusicState {
   url: string;
@@ -21,6 +20,7 @@ export interface MusicState {
   sessionId?: string;
   account?: string;
   model?: string;
+  interface?: "producer";
   credits_remaining?: number;
   hint?: string;
 }
@@ -40,17 +40,6 @@ export interface SessionSnapshot {
   busy: boolean;
   progresses: string[];
   errors: string[];
-}
-
-export interface ComposeSpec {
-  prompt: string;
-  title: string;
-  instrumental?: boolean;
-  lyrics?: string;
-  model?: string;
-  bpm?: number;
-  length?: string | number;
-  seed?: number;
 }
 
 const SYSTEM_DOWNLOADS = join(homedir(), "Downloads");
@@ -120,6 +109,9 @@ export async function readCreditsFast(page: Page): Promise<number | undefined> {
 export async function getMusicState(detailed = false): Promise<MusicState> {
   const page = await getMusicPage();
   await silencePlayerFast(page);
+  // A fresh /session may still be redirecting when Chrome first connects.
+  await page.locator('button[aria-label="Settings menu"]').or(page.getByRole("button", { name: /^(Log in|Sign up)$/i }))
+    .first().waitFor({ timeout: 10000 }).catch(() => {});
   const url = page.url();
   const quick = await page
     .evaluate(() => {
@@ -131,12 +123,13 @@ export async function getMusicState(detailed = false): Promise<MusicState> {
         .find((l) => l.textContent?.trim() === "Model")
         ?.parentElement?.querySelector("button") as HTMLElement | null;
       return {
+        producer: Boolean(document.querySelector('textarea[aria-label="Chat message"]')),
         hasLogin: Boolean(loginBtn),
         account: acctBtn?.innerText?.replace(/\s+/g, " ").trim() || undefined,
         model: modelBtn?.innerText?.replace(/\s+/g, " ").trim() || undefined,
       };
     })
-    .catch(() => ({ hasLogin: false, account: undefined, model: undefined }));
+    .catch(() => ({ producer: false, hasLogin: false, account: undefined, model: undefined }));
 
   const signedIn = !quick.hasLogin && !/accounts\.google\.com/i.test(url) && Boolean(quick.account);
   const sessionId = sessionIdFromUrl(url);
@@ -146,6 +139,7 @@ export async function getMusicState(detailed = false): Promise<MusicState> {
     sessionId,
     account: quick.account,
     model: quick.model,
+    interface: quick.producer ? "producer" : undefined,
   };
   if (!signedIn) {
     state.hint = "Not signed in to Google Flow Music. Run `fast-flow-music-mcp login` (or open flowmusic.app in Flow Chrome) and sign in with Google.";
@@ -155,231 +149,6 @@ export async function getMusicState(detailed = false): Promise<MusicState> {
     state.credits_remaining = await readCreditsFast(page).catch(() => undefined);
   }
   return state;
-}
-
-async function isComposeExpanded(page: Page): Promise<boolean> {
-  return page
-    .evaluate(() => {
-      const genBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Generate") as HTMLElement | undefined;
-      if (!genBtn) return false;
-      const rect = genBtn.getBoundingClientRect();
-      if (rect.width < 30 || rect.height < 16) return false;
-      const panel = genBtn.closest("[data-panel]") as HTMLElement | null;
-      if (panel) {
-        const size = parseFloat(panel.getAttribute("data-panel-size") || "100");
-        const op = parseFloat(getComputedStyle(panel).opacity || "1");
-        if (size < 5 || op < 0.2) return false;
-      }
-      return true;
-    })
-    .catch(() => false);
-}
-
-export async function ensureSessionComposeFast(page: Page): Promise<void> {
-  await dismissOverlaysFast(page);
-  if (!/\/session(\/|$|\?)/i.test(page.url())) {
-    await page.goto(FLOW_MUSIC_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    await page.waitForSelector('button[aria-label="Toggle compose panel"], button[aria-label="Open compose panel"], textarea[aria-label="Sound description"]', {
-      timeout: 15_000,
-    });
-    await silencePlayerFast(page);
-  }
-
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (await isComposeExpanded(page)) return;
-    const toggle = page.locator('button[aria-label="Toggle compose panel"], button[aria-label="Open compose panel"]').first();
-    if (await toggle.isVisible().catch(() => false)) {
-      await toggle.click({ timeout: 5000 });
-    }
-    const opened = await page
-      .waitForFunction(
-        () => {
-          const genBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Generate") as HTMLElement | undefined;
-          if (!genBtn) return false;
-          const r = genBtn.getBoundingClientRect();
-          if (r.width < 30 || r.height < 16) return false;
-          const panel = genBtn.closest("[data-panel]") as HTMLElement | null;
-          if (panel) {
-            const size = parseFloat(panel.getAttribute("data-panel-size") || "100");
-            const op = parseFloat(getComputedStyle(panel).opacity || "1");
-            if (size < 5 || op < 0.2) return false;
-          }
-          return true;
-        },
-        null,
-        { timeout: 3500 },
-      )
-      .then(() => true, () => false);
-    if (opened) return;
-    await page.waitForTimeout(250);
-  }
-  throw new Error("Could not open the Compose panel in Google Flow Music.");
-}
-
-async function setSwitchState(page: Page, ariaLabel: string, wantOn: boolean): Promise<void> {
-  const sw = page.locator(`button[role="switch"][aria-label="${ariaLabel}"]`).first();
-  await sw.waitFor({ state: "visible", timeout: 5000 });
-  const cur = (await sw.getAttribute("aria-checked")) === "true";
-  if (cur === wantOn) return;
-  await sw.scrollIntoViewIfNeeded().catch(() => {});
-  await sw.click({ timeout: 5000 });
-  await page
-    .waitForFunction(
-      ({ label, expected }) => {
-        const el = document.querySelector(`button[role="switch"][aria-label="${label}"]`);
-        return el?.getAttribute("aria-checked") === String(expected);
-      },
-      { label: ariaLabel, expected: wantOn },
-      { timeout: 3000 },
-    )
-    .catch(() => {});
-}
-
-async function expandSectionIfCollapsed(page: Page, sectionName: "Lyrics" | "Sound" | "Details"): Promise<void> {
-  const btn = page.locator(`button[aria-label="Expand ${sectionName} section"]`).first();
-  if (await btn.isVisible().catch(() => false)) {
-    await btn.scrollIntoViewIfNeeded().catch(() => {});
-    await btn.click({ timeout: 4000 });
-    await page.waitForTimeout(180);
-  }
-}
-
-async function setInputValueFast(page: Page, selector: string, text: string): Promise<void> {
-  const el = page.locator(selector).first();
-  await el.waitFor({ state: "visible", timeout: 5000 });
-  await el.scrollIntoViewIfNeeded().catch(() => {});
-  await el.click({ timeout: 4000 });
-  await page.keyboard.press("ControlOrMeta+a");
-  await page.keyboard.press("Backspace");
-  if (text.length > 0) {
-    await page.keyboard.insertText(text);
-  }
-}
-
-async function setAdvancedFieldFast(page: Page, labelText: "BPM" | "Length" | "Seed", value?: string): Promise<void> {
-  const input = page.locator("label", { hasText: new RegExp(`^${labelText}$`) }).locator("..").locator("input").first();
-  if (!(await input.isVisible().catch(() => false))) return;
-  await input.scrollIntoViewIfNeeded().catch(() => {});
-  await input.click({ timeout: 4000 });
-  await page.keyboard.press("ControlOrMeta+a");
-  await page.keyboard.press("Backspace");
-  if (value !== undefined && value.length > 0) {
-    await page.keyboard.insertText(value);
-  }
-  await input.blur().catch(() => {});
-}
-
-async function pickModelFast(page: Page, model: string): Promise<void> {
-  const btn = page.locator("label", { hasText: /^Model$/ }).locator("..").locator("button").first();
-  await btn.waitFor({ state: "visible", timeout: 5000 });
-  const current = (await btn.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
-  if (current.toLowerCase().includes(model.toLowerCase())) return;
-
-  await btn.scrollIntoViewIfNeeded().catch(() => {});
-  await btn.click({ timeout: 4000 });
-  const items = page.locator('[role="menuitem"]');
-  await items.first().waitFor({ state: "visible", timeout: 4000 });
-
-  const clicked = await page.evaluate((target) => {
-    const needle = target.toLowerCase();
-    const list = [...document.querySelectorAll('[role="menuitem"]')] as HTMLElement[];
-    const match = list.find((el) => (el.innerText || "").toLowerCase().includes(needle));
-    if (!match) return { ok: false as const, available: list.map((el) => (el.innerText || "").replace(/\s+/g, " ").trim()) };
-    match.click();
-    return { ok: true as const, picked: (match.innerText || "").replace(/\s+/g, " ").trim() };
-  }, model);
-
-  if (!clicked.ok) {
-    await dismissOverlaysFast(page);
-    throw new Error(`Model "${model}" not found. Available: ${clicked.available.join(", ")}`);
-  }
-
-  await page
-    .waitForFunction(
-      (needle) => {
-        const label = [...document.querySelectorAll("label")].find((l) => l.textContent?.trim() === "Model");
-        const b = label?.parentElement?.querySelector("button") as HTMLElement | null;
-        return Boolean(b && b.innerText.toLowerCase().includes(needle));
-      },
-      model.toLowerCase(),
-      { timeout: 3000 },
-    )
-    .catch(() => {});
-}
-
-async function setTitleFast(page: Page, title: string): Promise<void> {
-  await expandSectionIfCollapsed(page, "Details");
-  const focused = await page.evaluate(() => {
-    const genBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Generate");
-    let root = genBtn?.parentElement;
-    while (root && !root.innerText.includes("Lyrics")) root = root.parentElement;
-    if (!root) return false;
-    const tas = [...root.querySelectorAll("textarea")] as HTMLTextAreaElement[];
-    const titleTa = tas.find((ta) => !ta.getAttribute("aria-label") || /title/i.test(ta.getAttribute("aria-label") || ""));
-    if (!titleTa) return false;
-    titleTa.scrollIntoView({ block: "nearest" });
-    titleTa.focus();
-    return true;
-  });
-  if (!focused) throw new Error("Could not find the Title field inside the Details section.");
-  await page.keyboard.press("ControlOrMeta+a");
-  await page.keyboard.press("Backspace");
-  if (title.trim()) {
-    await page.keyboard.insertText(title.trim());
-  }
-}
-
-export async function fillComposeAndSubmitFast(page: Page, spec: ComposeSpec): Promise<void> {
-  await ensureSessionComposeFast(page);
-
-  const instrumental = Boolean(spec.instrumental);
-  await expandSectionIfCollapsed(page, "Lyrics");
-  await setSwitchState(page, "Toggle instrumental mode", instrumental);
-  if (!instrumental) {
-    const lyricsText = (spec.lyrics ?? "").trim();
-    const lyricsVisible = await page.locator('textarea[aria-label="Lyrics"]').first().isVisible().catch(() => false);
-    if (lyricsVisible) {
-      await setInputValueFast(page, 'textarea[aria-label="Lyrics"]', lyricsText);
-    }
-  }
-
-  await expandSectionIfCollapsed(page, "Sound");
-  const cleanPrompt = spec.prompt.replace(/\s*\n+\s*/g, " ").trim();
-  await setInputValueFast(page, 'textarea[aria-label="Sound description"]', cleanPrompt);
-
-  const needsAdvanced =
-    spec.bpm !== undefined || spec.length !== undefined || spec.seed !== undefined || Boolean(spec.model);
-  const advWasOn =
-    (await page.locator('button[role="switch"][aria-label="Toggle advanced sound mode"]').first().getAttribute("aria-checked")) === "true";
-
-  if (needsAdvanced || advWasOn) {
-    await setSwitchState(page, "Toggle advanced sound mode", true);
-    await setAdvancedFieldFast(page, "BPM", spec.bpm !== undefined ? String(spec.bpm) : "");
-    await setAdvancedFieldFast(page, "Length", spec.length !== undefined ? formatLengthInput(spec.length) : "");
-    await setAdvancedFieldFast(page, "Seed", spec.seed !== undefined ? String(spec.seed) : "");
-    if (spec.model) {
-      await pickModelFast(page, spec.model);
-    }
-    if (!needsAdvanced) {
-      await setSwitchState(page, "Toggle advanced sound mode", false);
-    }
-  }
-
-  await setTitleFast(page, spec.title);
-
-  const genBtn = page.getByRole("button", { name: /^Generate$/i }).first();
-  await genBtn.scrollIntoViewIfNeeded().catch(() => {});
-  await page.waitForFunction(
-    () => {
-      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Generate") as HTMLButtonElement | undefined;
-      return Boolean(b && !b.disabled);
-    },
-    null,
-    { timeout: 5000 },
-  );
-
-  await genBtn.click({ timeout: 5000 });
-  await silencePlayerFast(page);
 }
 
 export async function snapshotSessionSongs(page: Page): Promise<SessionSnapshot> {
@@ -650,8 +419,14 @@ export async function listSongsFast(page: Page, scope: "library" | "session" = "
 
 export async function newSessionFast(page: Page): Promise<{ url: string }> {
   await dismissOverlaysFast(page);
+  // The unqualified /session redirects to the last conversation, including its songs.
   await page.goto(FLOW_MUSIC_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.locator('button[aria-label="Settings menu"]').waitFor({ timeout: 20000 });
+  await page.waitForURL(/\/session\/[0-9a-f-]{36}/i, { timeout: 20000 });
+  await page.getByRole("button", { name: "New side chat", exact: true }).last().click();
+  await page.waitForURL(/\/session\?side=1/);
+  await page.getByRole("button", { name: "Side chat options" }).waitFor({ timeout: 20000 });
   await silencePlayerFast(page);
-  await ensureSessionComposeFast(page);
+  await page.getByRole("textbox", { name: "Chat message" }).waitFor({ timeout: 20000 });
   return { url: page.url() };
 }

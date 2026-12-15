@@ -5,8 +5,6 @@ import type { Page } from "playwright-core";
 import { OUTPUT_ROOT, getMusicPage } from "./chrome.js";
 import {
   downloadSongFast,
-  ensureSessionComposeFast,
-  fillComposeAndSubmitFast,
   getMusicState,
   isPolicyError,
   listSongsFast,
@@ -14,12 +12,11 @@ import {
   silencePlayerFast,
   snapshotSessionSongs,
   type AudioFormat,
-  type SessionSnapshot,
   type SongCard,
 } from "./driver.js";
 
 import { parseTrack, type TrackInput } from "./inputs.js";
-import { submitAdvanced, waitForResult, type AdvancedTrack } from "./advanced.js";
+import { submitProducer, waitForResult } from "./advanced.js";
 export type { TrackInput } from "./inputs.js";
 
 export type JobStatus = "queued" | "submitting" | "rendering" | "downloading" | "done" | "failed" | "cancelled";
@@ -51,13 +48,6 @@ export interface Job {
   timings: JobTimings;
   createdAt: string;
   finishedAt?: string;
-}
-
-interface ActiveRender {
-  job: Job;
-  retriesLeft: number;
-  deadline: number;
-  renderStartedAt: number;
 }
 
 class AsyncMutex {
@@ -92,19 +82,12 @@ class AsyncMutex {
 
 export const projectDir = (project: string) => resolve(OUTPUT_ROOT, project.replace(/[^\w.-]+/g, "_"));
 
-const RENDER_TIMEOUT_MS = 5 * 60_000;
-const MONITOR_INTERVAL_MS = 900;
-
 export class FlowMusicManager {
   readonly concurrency: number;
   readonly pauseMs: number;
   private jobs = new Map<string, Job>();
-  private active = new Map<string, ActiveRender>();
-  private claimedSongIds = new Set<string>();
-  private baselineSongIds = new Set<string>();
   private uiLock = new AsyncMutex();
   private pumping = false;
-  private monitorTimer: NodeJS.Timeout | null = null;
   private lastSubmitAt = 0;
 
   constructor(opts?: { concurrency?: number; pauseMs?: number }) {
@@ -303,8 +286,6 @@ export class FlowMusicManager {
     }
     return this.uiLock.run(async () => {
       const page = await getMusicPage();
-      this.baselineSongIds.clear();
-      this.claimedSongIds.clear();
       return newSessionFast(page);
     });
   }
@@ -336,9 +317,8 @@ export class FlowMusicManager {
     }
   }
 
-  private async runAdvanced(job: Job, track: AdvancedTrack, t0: number) {
-    // Producer can rename songs and includes the reference in its conversation.
-    // Use a dedicated page per job, never the shared Compose monitor's FIFO.
+  private async runProducer(job: Job, track: TrackInput, t0: number) {
+    // A dedicated chat keeps concurrent results separate even when titles change.
     const page = await this.uiLock.run(async () => {
       job.timings.uiWaitMs = Date.now() - t0;
       const host = await getMusicPage();
@@ -346,7 +326,8 @@ export class FlowMusicManager {
     });
     try {
       job.progress = "submitting";
-      await submitAdvanced(page, track, job.songTitle);
+      job.note = "Producer interprets model, timing, seed and edit instructions as requests.";
+      await submitProducer(page, track, job.songTitle);
       job.timings.submitMs = Date.now() - t0;
       const renderStart = Date.now();
       job.status = "rendering";
@@ -382,64 +363,7 @@ export class FlowMusicManager {
   private async submitOne(job: Job): Promise<void> {
     const t0 = Date.now();
     try {
-      const params = job.params;
-      if ("audio_path" in params || "song_id" in params) {
-        await this.runAdvanced(job, params, t0);
-        return;
-      }
-      await this.uiLock.run(async () => {
-        const uiStart = Date.now();
-        job.timings.uiWaitMs = uiStart - t0;
-
-        const state = await getMusicState(false);
-        if (!state.signedIn) throw new Error(state.hint || "Flow Music is not signed in.");
-
-        const page = await getMusicPage();
-        await ensureSessionComposeFast(page);
-
-        const before = await snapshotSessionSongs(page);
-        if (this.active.size === 0) {
-          this.baselineSongIds.clear();
-          this.claimedSongIds.clear();
-        }
-        for (const s of before.songs) {
-          this.baselineSongIds.add(s.id);
-        }
-
-        // Ensure unique title against already-visible songs in this session
-        const existingTitles = new Set(before.songs.map((s) => s.title.toLowerCase()));
-        if (existingTitles.has(job.songTitle.toLowerCase())) {
-          job.songTitle = `${job.songTitle}-${job.id.slice(0, 4)}`;
-        }
-
-        job.progress = "submitting";
-        await fillComposeAndSubmitFast(page, {
-          ...params,
-          title: job.songTitle,
-        });
-
-        this.lastSubmitAt = Date.now();
-        // If starting from a fresh /session, wait briefly for Flow Music to assign /session/<uuid>
-        // before a concurrent job submits into the same session.
-        if (!/\/session\/[0-9a-f-]{36}/i.test(page.url())) {
-          await page.waitForURL(/\/session\/[0-9a-f-]{36}/i, { timeout: 6000 }).catch(() => {});
-        }
-        await page.waitForTimeout(500);
-        job.timings.submitMs = Date.now() - uiStart;
-      });
-
-      job.status = "rendering";
-      job.progress = "0%";
-
-      this.active.set(job.id, {
-        job,
-        retriesLeft: job.params.retries ?? 1,
-        deadline: Date.now() + RENDER_TIMEOUT_MS,
-        renderStartedAt: Date.now(),
-      });
-
-      this.ensureMonitor();
-      void this.pump();
+      await this.runProducer(job, job.params, t0);
     } catch (err) {
       job.status = "failed";
       job.progress = undefined;
@@ -450,109 +374,7 @@ export class FlowMusicManager {
     }
   }
 
-  private ensureMonitor(): void {
-    if (this.monitorTimer || this.active.size === 0) return;
-    this.monitorTimer = setTimeout(() => {
-      this.monitorTimer = null;
-      void this.monitorTick();
-    }, MONITOR_INTERVAL_MS);
-  }
-
-  private async monitorTick(): Promise<void> {
-    if (this.active.size === 0) return;
-    try {
-      const page = await getMusicPage();
-      const snap = await snapshotSessionSongs(page);
-      this.reconcile(snap);
-    } catch {
-      // Transient CDP glitch; next tick retries
-    } finally {
-      if (this.active.size > 0) this.ensureMonitor();
-    }
-  }
-
-  private reconcile(snap: SessionSnapshot): void {
-    const now = Date.now();
-    const activeList = [...this.active.values()];
-
-    // 1. Update progress indicators
-    for (const [idx, ar] of activeList.entries()) {
-      if (snap.progresses[idx]) {
-        ar.job.progress = snap.progresses[idx];
-      } else if (snap.progresses[0]) {
-        ar.job.progress = snap.progresses[0];
-      } else if (snap.busy) {
-        ar.job.progress = "generating";
-      }
-    }
-
-    // 2. Match newly finished songs (not baseline, not already claimed, More options ready)
-    const fresh = snap.songs.filter(
-      (s) => s.hasMoreBtn && !this.baselineSongIds.has(s.id) && !this.claimedSongIds.has(s.id),
-    );
-
-    for (const song of fresh) {
-      const owner = this.findOwnerForSong(song, [...this.active.values()]);
-      if (!owner) continue;
-
-      this.claimedSongIds.add(song.id);
-      this.active.delete(owner.job.id);
-      owner.job.songId = song.id;
-      owner.job.songUrl = song.url;
-      owner.job.timings.renderMs = now - owner.renderStartedAt;
-      owner.job.status = "downloading";
-      owner.job.progress = "downloading";
-      void this.finalizeDownload(owner.job, song);
-    }
-
-    // 3. Handle explicit error alerts when page stops being busy
-    if (snap.errors.length && !snap.busy && activeList.length === 1) {
-      const ar = activeList[0];
-      const reason = snap.errors[0];
-      this.active.delete(ar.job.id);
-      if (!isPolicyError(reason) && ar.retriesLeft > 0) {
-        ar.job.status = "queued";
-        ar.job.params.retries = ar.retriesLeft - 1;
-        ar.job.note = `Retrying after Flow Music error: ${reason}`;
-      } else {
-        ar.job.status = "failed";
-        ar.job.error = reason;
-        ar.job.finishedAt = new Date().toISOString();
-      }
-      void this.pump();
-      return;
-    }
-
-    // 4. Timeouts
-    for (const ar of [...this.active.values()]) {
-      if (now > ar.deadline) {
-        this.active.delete(ar.job.id);
-        ar.job.status = "failed";
-        ar.job.error = "Timed out waiting for Flow Music to finish generating.";
-        ar.job.finishedAt = new Date().toISOString();
-        void this.pump();
-      }
-    }
-  }
-
-  private findOwnerForSong(song: SongCard, activeList: ActiveRender[]): ActiveRender | undefined {
-    if (!activeList.length) return undefined;
-    const lowerTitle = song.title.toLowerCase();
-    // 1. Exact title match (every job assigns a unique title in Details)
-    const exact = activeList.find((a) => a.job.songTitle.toLowerCase() === lowerTitle);
-    if (exact) return exact;
-    // 2. Prefix match
-    const prefix = activeList.find(
-      (a) => lowerTitle.startsWith(a.job.songTitle.toLowerCase()) || a.job.songTitle.toLowerCase().startsWith(lowerTitle),
-    );
-    if (prefix) return prefix;
-    // 3. Single active job
-    if (activeList.length === 1) return activeList[0];
-    // 4. Oldest active job (FIFO)
-    return activeList.sort((a, b) => a.renderStartedAt - b.renderStartedAt)[0];
-  }
-
-  private async finalizeDownload(job: Job, song: SongCard, sourcePage?: Page): Promise<void> {
+  private async finalizeDownload(job: Job, song: SongCard, page: Page): Promise<void> {
     const dlStart = Date.now();
     try {
       mkdirSync(job.outputDir, { recursive: true });
@@ -561,7 +383,6 @@ export class FlowMusicManager {
 
       const release = await this.uiLock.acquire();
       try {
-        const page = sourcePage ?? await getMusicPage();
         await silencePlayerFast(page);
         const saved = await downloadSongFast(page, song.id, stem, format, release);
         job.files = saved;

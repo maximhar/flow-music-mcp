@@ -49,7 +49,7 @@ server.registerTool(
   {
     title: "Queue fast concurrent Flow Music generations",
     description:
-      "Queue 1-50 Flow Music tracks. Use plain Compose or supply audio_path to upload your audio to Google Flow Producer. Optional clip_start_seconds and clip_end_seconds send only a local FFmpeg excerpt. Reference prompts request Lyria 3.5 and musical settings; Producer can choose how to interpret them. Runs up to FLOW_MUSIC_CONCURRENCY (default 3) concurrently with instant CDP text input, silent no-autoplay playback guard, and automatic lossless WAV/MP3/M4A downloads. Returns job IDs immediately; poll with music_wait.",
+      "Queue 1-50 Flow Music tracks. Use Producer chat for text or supply audio_path for a musical reference. Optional clip_start_seconds and clip_end_seconds send only a local FFmpeg excerpt. Requests Lyria 4 by default. Model, lyrics, timing and seed are instructions to Producer, not guaranteed controls. Runs up to FLOW_MUSIC_CONCURRENCY (default 3) concurrently with instant CDP text input, silent no-autoplay playback guard, and automatic lossless WAV/MP3/M4A downloads. Returns job IDs immediately; poll with music_wait.",
     inputSchema: {
       project: z.string().min(1).describe("Output folder name under FLOW_MUSIC_OUTPUT_DIR (default ~/flow-music-out)."),
       tracks: z.array(z.union([referenceSchema, composeSchema])).min(1).max(50),
@@ -64,7 +64,7 @@ server.registerTool(
   {
     title: "Remix existing Flow Music songs",
     description:
-      "Create new songs from Flow song UUIDs. Cover uses strength (0 similar to 1 different, default 0.5). Replace or extend require start_seconds and end_seconds as absolute timeline positions. These are paid generations. Use music_wait for files.",
+      "Create new songs from Flow song UUIDs. Cover uses strength (0 similar to 1 different, default 0.5). Replace or extend require start_seconds and end_seconds as absolute timeline positions. Producer interprets these as requests. Exact edit boundaries and strength are not guaranteed. These are paid generations. Use music_wait for files.",
     inputSchema: {
       project: z.string().min(1).describe("Output folder name."),
       tracks: z.array(remixSchema).min(1).max(50),
@@ -143,7 +143,7 @@ server.registerTool(
   "music_new_session",
   {
     title: "Start a new Flow Music studio session",
-    description: "Open a fresh Google Flow Music studio session with the Compose panel ready.",
+    description: "Open a fresh Google Flow Music studio session with Producer chat ready.",
     inputSchema: {},
     annotations: { openWorldHint: true },
   },

@@ -5,7 +5,7 @@ import type { AudioFormat } from "./driver.js";
 import { FlowMusicManager, type TrackInput } from "./queue.js";
 import { runSetup } from "./setup.js";
 
-const HELP = `fast-flow-music-mcp — Fast local MCP server & CLI for Google Flow Music (Lyria 3.5)
+const HELP = `fast-flow-music-mcp — Fast local MCP server & CLI for Google Flow Music (Lyria 4)
 
 Usage:
   fast-flow-music-mcp                         Start MCP stdio server (default)
