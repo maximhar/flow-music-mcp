@@ -66,19 +66,29 @@ export async function submitProducer(page: Page, track: TrackInput, title: strin
   page.setDefaultTimeout(20000);
   await installNoAutoplayGuard(page);
   const chat = page.getByRole("textbox", { name: "Chat message", exact: true });
-  const send = async (attachment?: Locator) => {
+  const send = async (attachment?: Locator, rejection?: Locator) => {
     await chat.waitFor();
     if (!await page.getByRole("button", { name: "Side chat options" }).isVisible()) {
       throw new Error("Expected an isolated Producer side chat. No message sent.");
     }
-    if (attachment) await attachment.waitFor();
+    const checkUpload = async (ready: Promise<void>) => {
+      if (!rejection) return ready;
+      const blocked = await Promise.race([
+        ready.then(() => false),
+        rejection.waitFor({ timeout: 0 }).then(() => true),
+      ]);
+      if (blocked || await rejection.isVisible()) {
+        throw new Error("Flow rejected the audio reference. Vocal uploads are unavailable in this region. Use a text prompt or an instrumental recording.");
+      }
+    };
+    if (attachment) await checkUpload(attachment.waitFor());
     if (await page.locator('main a[href*="/song/"]').count() || await chat.inputValue()) {
       throw new Error("Producer opened an existing conversation or draft. No message sent.");
     }
     const message = producerPrompt(track, title);
     await chat.fill(message);
     const button = page.getByRole("button", { name: "Send message", exact: true });
-    await button.click({ trial: true, timeout: 60000 });
+    await checkUpload(button.click({ trial: true, timeout: 60000 }));
     if (attachment && !await attachment.isVisible()) throw new Error("Attachment lost before submission.");
     await button.click();
     await page.waitForURL(url => /^\/session\/[0-9a-f-]{36}$/i.test(url.pathname) && url.searchParams.get("side") === "1", { waitUntil: "commit", timeout: 30000 });
@@ -120,7 +130,10 @@ export async function submitProducer(page: Page, track: TrackInput, title: strin
       page.getByRole("menuitem", { name: /^Audio(?: Use.*)?$/i }).click(),
     ]);
     await chooser.setFiles(file);
-    await send(page.getByRole("button", { name: "Remove " + basename(file), exact: true }));
+    // Flow can briefly show an attachment before rejecting the upload. Stop at
+    // the dialog even if the send button becomes enabled underneath it.
+    const rejection = page.getByText(/uploading tracks with vocals is not available in your region/i).first();
+    await send(page.getByRole("button", { name: "Remove " + basename(file), exact: true }), rejection);
   });
 }
 

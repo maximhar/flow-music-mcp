@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
+import { fileURLToPath } from "node:url";
 import { findChromeExecutable } from "../dist/chrome.js";
 import { producerPrompt, submitProducer, waitForResult } from "../dist/advanced.js";
 
@@ -49,4 +50,29 @@ test("Flow redirects to old songs, then opens a clean side chat and returns the 
   const result = await waitForResult(page);
   assert.equal(result.id, fresh);
   assert.equal(result.title, "Renamed");
+});
+
+test("regional vocal rejection stops before submission and reports the reason", { timeout: 10000 }, async t => {
+  const executablePath = findChromeExecutable();
+  if (!executablePath) return t.skip("Chrome unavailable");
+  const browser = await chromium.launch({ executablePath, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: `
+    <button aria-label="Settings menu">Member</button>
+    <button aria-label="New side chat" onclick="history.pushState(null,'','/session?side=1')"></button>
+    <main>
+      <button aria-label="Side chat options"></button>
+      <textarea aria-label="Chat message"></textarea>
+      <button aria-label="Add audio or image"></button>
+      <button role="menuitem" onclick="document.querySelector('input').click()">Audio</button>
+      <input type="file" onchange="document.querySelector('dialog').showModal()">
+      <button aria-label="Remove producer.test.mjs"></button>
+      <button aria-label="Send message" onclick="document.title='sent'"></button>
+      <dialog>Uploading tracks with vocals is not available in your region.</dialog>
+    </main>
+    <script>history.replaceState(null, "", "/session/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa");</script>` }));
+  await assert.rejects(submitProducer(page, { prompt: "Flute", audio_path: fileURLToPath(import.meta.url) }, "Test"),
+    /Vocal uploads are unavailable in this region/);
+  assert.notEqual(await page.title(), "sent");
 });
